@@ -2,8 +2,9 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
   createOperatorAuthHook,
-  formatPaise,
   parseNonNegativePaise,
+  toSafePaiseNumber,
+  UnsafeMoneyError,
   type Clock,
 } from '../platform/index.js';
 import { priceUnits, type PricingTier } from './pricing.js';
@@ -11,26 +12,37 @@ import {
   CustomerNotFoundError,
   DuplicatePlanAssignmentError,
   PlanNotFoundError,
-  type PricingRepository,
+  type PricingService,
 } from './repository.js';
 
-const nonNegativeIntegerInputSchema = z
-  .union([
-    z.number().int().nonnegative(),
-    z.string().regex(/^\d+$/, 'Must be a non-negative integer string'),
-  ])
-  .transform((value) => parseNonNegativePaise(value));
+const MAX_PG_BIGINT = 9_223_372_036_854_775_807n;
 
-const positiveUnitsInputSchema = z
-  .union([
-    z.number().int().positive(),
-    z.string().regex(/^[1-9]\d*$/, 'Must be a positive integer string'),
-  ])
+// Parse units and money strictly from strings straight to BigInt so IEEE-754
+// Number precision limits never silently corrupt large values before validation.
+const nonNegativeBigIntStringSchema = z
+  .string()
+  .regex(/^\d+$/, 'Must be a non-negative integer string')
+  .transform((value) => parseNonNegativePaise(value))
+  .refine((value) => value <= MAX_PG_BIGINT, {
+    message: `Must be <= ${MAX_PG_BIGINT.toString()}`,
+  });
+
+const positiveUnitsStringSchema = z
+  .string()
+  .regex(/^[1-9]\d*$/, 'Must be a positive integer string')
+  .transform((value) => BigInt(value))
+  .refine((value) => value <= MAX_PG_BIGINT, {
+    message: `Must be <= ${MAX_PG_BIGINT.toString()}`,
+  });
+
+const nonNegativeUnitsQuerySchema = z
+  .string()
+  .regex(/^\d+$/, 'units must be a non-negative integer string')
   .transform((value) => BigInt(value));
 
 const tierSchema = z.object({
-  upToUnits: positiveUnitsInputSchema.nullable(),
-  unitPricePaise: nonNegativeIntegerInputSchema,
+  upToUnits: positiveUnitsStringSchema.nullable(),
+  unitPricePaise: nonNegativeBigIntStringSchema,
 });
 
 const createPlanBodySchema = z.object({
@@ -56,11 +68,14 @@ const assignPlanBodySchema = z.union([
 
 const quoteQuerySchema = z.object({
   customerId: z.string().uuid(),
-  units: z.string().regex(/^\d+$/, 'units must be a non-negative integer').transform((value) => BigInt(value)),
+  units: nonNegativeUnitsQuerySchema,
 });
 
 export interface PricingRoutesDeps {
-  readonly pricing: PricingRepository;
+  readonly pricing: Pick<
+    PricingService,
+    'createPlanVersion' | 'assignPlanToCustomer' | 'getActiveCustomerPlan'
+  >;
   readonly operatorApiKey: string;
   readonly clock: Clock;
 }
@@ -83,6 +98,18 @@ export async function registerPricingRoutes(
         });
       }
 
+      // Ensure every money field can be safely returned as a JSON integer BEFORE writing.
+      try {
+        for (const tier of parsed.data.tiers) {
+          toSafePaiseNumber(tier.unitPricePaise);
+        }
+      } catch (error) {
+        if (error instanceof UnsafeMoneyError) {
+          return reply.code(422).send({ error: error.message });
+        }
+        throw error;
+      }
+
       const tiers: PricingTier[] = parsed.data.tiers.map((tier) => ({
         upToUnits: tier.upToUnits,
         unitPricePaise: tier.unitPricePaise,
@@ -98,10 +125,13 @@ export async function registerPricingRoutes(
           tiers: plan.tiers.map((tier) => ({
             tierOrder: tier.tierOrder,
             upToUnits: tier.upToUnits === null ? null : tier.upToUnits.toString(),
-            unitPricePaise: formatPaise(tier.unitPricePaise),
+            unitPricePaise: toSafePaiseNumber(tier.unitPricePaise),
           })),
         });
       } catch (error) {
+        if (error instanceof UnsafeMoneyError) {
+          return reply.code(422).send({ error: error.message });
+        }
         return reply.code(400).send({
           error: error instanceof Error ? error.message : 'Invalid pricing tiers',
         });
@@ -147,7 +177,7 @@ export async function registerPricingRoutes(
           createdAt: assignment.createdAt.toISOString(),
         });
       } catch (error) {
-        if (error instanceof PlanNotFoundError || error instanceof CustomerNotFoundError) {
+        if (error instanceof CustomerNotFoundError || error instanceof PlanNotFoundError) {
           return reply.code(404).send({ error: error.message });
         }
         if (error instanceof DuplicatePlanAssignmentError) {
@@ -187,6 +217,16 @@ export async function registerPricingRoutes(
         });
       }
 
+      let safePricePaise: number;
+      try {
+        safePricePaise = toSafePaiseNumber(pricePaise);
+      } catch (error) {
+        if (error instanceof UnsafeMoneyError) {
+          return reply.code(422).send({ error: error.message });
+        }
+        throw error;
+      }
+
       return reply.code(200).send({
         customerId: activePlan.customerId,
         planId: activePlan.plan.id,
@@ -194,7 +234,7 @@ export async function registerPricingRoutes(
         planVersion: activePlan.plan.version,
         effectiveFrom: activePlan.effectiveFrom.toISOString(),
         units: parsed.data.units.toString(),
-        pricePaise: formatPaise(pricePaise),
+        pricePaise: safePricePaise,
         asOf: asOf.toISOString(),
       });
     },

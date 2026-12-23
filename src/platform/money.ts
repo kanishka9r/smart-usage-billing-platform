@@ -12,7 +12,19 @@
  */
 export type Paise = bigint;
 
+export const MAX_SAFE_PAISE: Paise = BigInt(Number.MAX_SAFE_INTEGER);
+export const MIN_SAFE_PAISE: Paise = BigInt(Number.MIN_SAFE_INTEGER);
+
 const INTEGER_STRING_PATTERN = /^-?\d+$/;
+
+export class UnsafeMoneyError extends Error {
+  constructor(value: Paise) {
+    super(
+      `Money value ${value.toString()} exceeds JavaScript safe integer range ([-${MAX_SAFE_PAISE.toString()}, ${MAX_SAFE_PAISE.toString()}]) and cannot be serialized as a JSON integer without rounding`,
+    );
+    this.name = 'UnsafeMoneyError';
+  }
+}
 
 /**
  * Explicitly parses a PostgreSQL BIGINT value (returned as a string by `pg`) or bigint
@@ -40,6 +52,18 @@ export function parseNonNegativePaise(value: string | bigint | number): Paise {
     throw new Error(`Money value must be non-negative paise, got ${amount.toString()}`);
   }
   return amount;
+}
+
+/**
+ * Converts BigInt paise to a JSON integer number ONLY if it fits within
+ * [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]; otherwise throws so
+ * callers return an explicit error instead of silently rounding.
+ */
+export function toSafePaiseNumber(value: Paise): number {
+  if (value > MAX_SAFE_PAISE || value < MIN_SAFE_PAISE) {
+    throw new UnsafeMoneyError(value);
+  }
+  return Number(value);
 }
 
 export function formatPaise(value: Paise): string {
