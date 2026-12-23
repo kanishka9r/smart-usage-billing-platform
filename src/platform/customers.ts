@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { createOperatorAuthHook, generateCustomerApiKey } from './auth.js';
+import { authenticateCustomerKey, createOperatorAuthHook, generateCustomerApiKey } from './auth.js';
 import type { Clock } from './clock.js';
-import { checkDatabaseHealth, type DbPool } from './db.js';
+import { checkDatabaseHealth, createPool, type DbPool } from './db.js';
 
 export interface CustomerRecord {
   readonly id: string;
@@ -19,6 +19,13 @@ export interface CreatedCustomerResult {
 
 export interface CustomerRepository {
   createCustomer(name: string): Promise<CreatedCustomerResult>;
+}
+
+export interface PlatformService {
+  createCustomer(name: string): Promise<CreatedCustomerResult>;
+  authenticateCustomer(rawKey: string): Promise<{ customerId: string; apiKeyId: string } | null>;
+  checkHealth(): Promise<boolean>;
+  close(): Promise<void>;
 }
 
 export class PgCustomerRepository implements CustomerRepository {
@@ -70,16 +77,31 @@ export class PgCustomerRepository implements CustomerRepository {
   }
 }
 
+export interface CreatePlatformServiceOptions {
+  readonly databaseUrl: string;
+  readonly clock: Clock;
+}
+
+export function createPlatformService(options: CreatePlatformServiceOptions): PlatformService {
+  const pool = createPool(options.databaseUrl);
+  const repository = new PgCustomerRepository(pool, options.clock);
+
+  return {
+    createCustomer: (name) => repository.createCustomer(name),
+    authenticateCustomer: (rawKey) => authenticateCustomerKey(pool, rawKey),
+    checkHealth: () => checkDatabaseHealth(pool),
+    close: () => pool.end(),
+  };
+}
+
 const createCustomerBodySchema = z.object({
   name: z.string().trim().min(1).max(200),
 });
 
 export interface PlatformRoutesDeps {
-  readonly pool: DbPool;
-  readonly customers: CustomerRepository;
+  readonly platform: Pick<PlatformService, 'createCustomer' | 'checkHealth'>;
   readonly operatorApiKey: string;
   readonly clock: Clock;
-  readonly checkHealth?: () => Promise<boolean>;
 }
 
 export async function registerPlatformRoutes(
@@ -87,10 +109,9 @@ export async function registerPlatformRoutes(
   deps: PlatformRoutesDeps,
 ): Promise<void> {
   const requireOperator = createOperatorAuthHook(deps.operatorApiKey);
-  const checkHealth = deps.checkHealth ?? (() => checkDatabaseHealth(deps.pool));
 
   app.get('/health', async (_request, reply) => {
-    const dbOk = await checkHealth();
+    const dbOk = await deps.platform.checkHealth();
     const body = {
       status: dbOk ? 'ok' : 'error',
       db: dbOk ? 'up' : 'down',
@@ -111,7 +132,7 @@ export async function registerPlatformRoutes(
         });
       }
 
-      const created = await deps.customers.createCustomer(parsed.data.name);
+      const created = await deps.platform.createCustomer(parsed.data.name);
 
       return reply.code(201).send({
         id: created.customer.id,

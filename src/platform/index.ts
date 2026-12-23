@@ -2,28 +2,21 @@ export { loadConfig, type AppConfig } from './config.js';
 export { SystemClock, SimulatedClock, type Clock } from './clock.js';
 export { periodOf, isInPeriod, type BillingPeriod } from './periods.js';
 export {
+  MAX_SAFE_PAISE,
+  MIN_SAFE_PAISE,
+  UnsafeMoneyError,
   parsePaise,
   parseNonNegativePaise,
-  formatPaise,
+  toSafePaiseNumber,
   type Paise,
 } from './money.js';
-export { createPool, checkDatabaseHealth, type DbPool, type DbClient } from './db.js';
+export { createOperatorAuthHook, type AuthenticatedCustomer } from './auth.js';
 export {
-  hashApiKey,
-  generateCustomerApiKey,
-  extractApiKey,
-  verifyOperatorKey,
-  createOperatorAuthHook,
-  authenticateCustomerKey,
-  type GeneratedApiKey,
-  type AuthenticatedCustomer,
-} from './auth.js';
-export {
-  PgCustomerRepository,
+  createPlatformService,
   registerPlatformRoutes,
   type CustomerRecord,
   type CreatedCustomerResult,
-  type CustomerRepository,
+  type PlatformService,
   type PlatformRoutesDeps,
 } from './customers.js';
 export { runMigrations, type MigrationResult } from './migrate.js';

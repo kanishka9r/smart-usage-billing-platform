@@ -2,43 +2,41 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import Fastify, { type FastifyInstance } from 'fastify';
 import {
-  createPool,
+  createPlatformService,
   loadConfig,
-  PgCustomerRepository,
   registerPlatformRoutes,
   SystemClock,
   type Clock,
-  type CustomerRepository,
-  type DbPool,
+  type PlatformService,
 } from './platform/index.js';
-import { PgPricingRepository, registerPricingRoutes, type PricingRepository } from './pricing/index.js';
+import {
+  createPricingService,
+  registerPricingRoutes,
+  type PricingService,
+} from './pricing/index.js';
 
 export interface BuildServerOptions {
-  readonly pool: DbPool;
   readonly clock: Clock;
   readonly operatorApiKey: string;
-  readonly customers?: CustomerRepository;
-  readonly pricing?: PricingRepository;
-  readonly checkHealth?: () => Promise<boolean>;
+  readonly platform: Pick<PlatformService, 'createCustomer' | 'checkHealth'>;
+  readonly pricing: Pick<
+    PricingService,
+    'createPlanVersion' | 'assignPlanToCustomer' | 'getActiveCustomerPlan'
+  >;
   readonly logger?: boolean;
 }
 
 export async function buildServer(options: BuildServerOptions): Promise<FastifyInstance> {
   const app = Fastify({ logger: options.logger ?? false });
 
-  const customers = options.customers ?? new PgCustomerRepository(options.pool, options.clock);
-  const pricing = options.pricing ?? new PgPricingRepository(options.pool, options.clock);
-
   await registerPlatformRoutes(app, {
-    pool: options.pool,
-    customers,
+    platform: options.platform,
     operatorApiKey: options.operatorApiKey,
     clock: options.clock,
-    ...(options.checkHealth ? { checkHealth: options.checkHealth } : {}),
   });
 
   await registerPricingRoutes(app, {
-    pricing,
+    pricing: options.pricing,
     operatorApiKey: options.operatorApiKey,
     clock: options.clock,
   });
@@ -48,19 +46,28 @@ export async function buildServer(options: BuildServerOptions): Promise<FastifyI
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const pool = createPool(config.DATABASE_URL);
   const clock = new SystemClock();
 
+  const platform = createPlatformService({
+    databaseUrl: config.DATABASE_URL,
+    clock,
+  });
+  const pricing = createPricingService({
+    databaseUrl: config.DATABASE_URL,
+    clock,
+  });
+
   const app = await buildServer({
-    pool,
     clock,
     operatorApiKey: config.OPERATOR_API_KEY,
+    platform,
+    pricing,
     logger: true,
   });
 
   const shutdown = async () => {
     await app.close();
-    await pool.end();
+    await Promise.all([platform.close(), pricing.close()]);
     process.exit(0);
   };
 

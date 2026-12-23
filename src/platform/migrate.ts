@@ -2,7 +2,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SystemClock, type Clock } from './clock.js';
-import { createPool, type DbPool } from './db.js';
+import { createPool } from './db.js';
 
 export interface MigrationResult {
   readonly applied: readonly string[];
@@ -21,10 +21,11 @@ function orderModules(modules: string[]): string[] {
 }
 
 export async function runMigrations(
-  pool: DbPool,
+  databaseUrl: string,
   migrationsDir: string,
-  clock: Clock,
+  clock: Clock = new SystemClock(),
 ): Promise<MigrationResult> {
+  const pool = createPool(databaseUrl);
   const client = await pool.connect();
   const applied: string[] = [];
   const skipped: string[] = [];
@@ -85,6 +86,7 @@ export async function runMigrations(
     return { applied, skipped };
   } finally {
     client.release();
+    await pool.end();
   }
 }
 
@@ -95,19 +97,15 @@ async function main(): Promise<void> {
   }
 
   const migrationsDir = path.resolve(process.cwd(), 'migrations');
-  const pool = createPool(databaseUrl);
-  const clock = new SystemClock();
-
-  try {
-    const result = await runMigrations(pool, migrationsDir, clock);
-    console.log(
-      `Migrations complete: ${result.applied.length} applied, ${result.skipped.length} skipped`,
-    );
-    for (const item of result.applied) {
-      console.log(`  applied: ${item}`);
-    }
-  } finally {
-    await pool.end();
+  const result = await runMigrations(databaseUrl, migrationsDir, new SystemClock());
+  console.log(
+    `Migrations complete: ${result.applied.length} applied, ${result.skipped.length} skipped`,
+  );
+  for (const item of result.applied) {
+    console.log(`  applied: ${item}`);
+  }
+  for (const item of result.skipped) {
+    console.log(`  skipped: ${item}`);
   }
 }
 

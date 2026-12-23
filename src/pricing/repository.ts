@@ -1,11 +1,16 @@
 import { randomUUID } from 'node:crypto';
+import pg from 'pg';
 import {
   parseNonNegativePaise,
   type Clock,
-  type DbPool,
   type Paise,
 } from '../platform/index.js';
 import { normalizeTiers, type NormalizedPricingTier, type PricingTier } from './pricing.js';
+
+const { Pool } = pg;
+
+const CUSTOMER_FK_CONSTRAINT = 'customer_plans_customer_id_fkey';
+const PLAN_FK_CONSTRAINT = 'customer_plans_plan_id_fkey';
 
 export interface PlanWithTiers {
   readonly id: string;
@@ -39,15 +44,15 @@ export interface ActiveCustomerPlan {
 }
 
 export class PlanNotFoundError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor() {
+    super('plan not found');
     this.name = 'PlanNotFoundError';
   }
 }
 
 export class CustomerNotFoundError extends Error {
-  constructor(customerId: string) {
-    super(`Customer not found: ${customerId}`);
+  constructor() {
+    super('customer not found');
     this.name = 'CustomerNotFoundError';
   }
 }
@@ -65,6 +70,10 @@ export interface PricingRepository {
   createPlanVersion(planKey: string, tiers: readonly PricingTier[]): Promise<PlanWithTiers>;
   assignPlanToCustomer(input: AssignPlanInput): Promise<CustomerPlanAssignment>;
   getActiveCustomerPlan(customerId: string, at: Date): Promise<ActiveCustomerPlan | null>;
+}
+
+export interface PricingService extends PricingRepository {
+  close(): Promise<void>;
 }
 
 interface PlanTierRow {
@@ -88,7 +97,7 @@ function isPgError(error: unknown): error is { code: string; constraint?: string
 
 export class PgPricingRepository implements PricingRepository {
   constructor(
-    private readonly pool: DbPool,
+    private readonly pool: pg.Pool,
     private readonly clock: Clock,
   ) {}
 
@@ -156,39 +165,61 @@ export class PgPricingRepository implements PricingRepository {
     try {
       await client.query('BEGIN');
 
-      const planResult =
-        input.planId !== undefined
-          ? await client.query<{ id: string; plan_key: string; version: number }>(
-              `SELECT id, plan_key, version
-               FROM pricing.plans
-               WHERE id = $1`,
-              [input.planId],
-            )
-          : await client.query<{ id: string; plan_key: string; version: number }>(
-              `SELECT id, plan_key, version
-               FROM pricing.plans
-               WHERE plan_key = $1 AND version = $2`,
-              [input.planKey, input.version],
-            );
+      let resolvedPlanId: string;
+      let resolvedPlanKey: string;
+      let resolvedPlanVersion: number;
 
-      const plan = planResult.rows[0];
-      if (!plan) {
-        throw new PlanNotFoundError('Requested plan version does not exist');
+      if (input.planId !== undefined) {
+        // Insert directly so PostgreSQL enforces both FKs and reports the exact
+        // constraint name (customer_plans_customer_id_fkey vs customer_plans_plan_id_fkey).
+        await client.query(
+          `INSERT INTO pricing.customer_plans (customer_id, plan_id, effective_from, created_at)
+           VALUES ($1, $2, $3, $4)`,
+          [input.customerId, input.planId, input.effectiveFrom, now],
+        );
+
+        const planResult = await client.query<{ id: string; plan_key: string; version: number }>(
+          `SELECT id, plan_key, version
+           FROM pricing.plans
+           WHERE id = $1`,
+          [input.planId],
+        );
+        const plan = planResult.rows[0];
+        if (!plan) {
+          throw new PlanNotFoundError();
+        }
+        resolvedPlanId = plan.id;
+        resolvedPlanKey = plan.plan_key;
+        resolvedPlanVersion = plan.version;
+      } else {
+        const planResult = await client.query<{ id: string; plan_key: string; version: number }>(
+          `SELECT id, plan_key, version
+           FROM pricing.plans
+           WHERE plan_key = $1 AND version = $2`,
+          [input.planKey, input.version],
+        );
+        const plan = planResult.rows[0];
+        if (!plan) {
+          throw new PlanNotFoundError();
+        }
+
+        await client.query(
+          `INSERT INTO pricing.customer_plans (customer_id, plan_id, effective_from, created_at)
+           VALUES ($1, $2, $3, $4)`,
+          [input.customerId, plan.id, input.effectiveFrom, now],
+        );
+        resolvedPlanId = plan.id;
+        resolvedPlanKey = plan.plan_key;
+        resolvedPlanVersion = plan.version;
       }
-
-      await client.query(
-        `INSERT INTO pricing.customer_plans (customer_id, plan_id, effective_from, created_at)
-         VALUES ($1, $2, $3, $4)`,
-        [input.customerId, plan.id, input.effectiveFrom, now],
-      );
 
       await client.query('COMMIT');
 
       return {
         customerId: input.customerId,
-        planId: plan.id,
-        planKey: plan.plan_key,
-        planVersion: plan.version,
+        planId: resolvedPlanId,
+        planKey: resolvedPlanKey,
+        planVersion: resolvedPlanVersion,
         effectiveFrom: input.effectiveFrom,
         createdAt: now,
       };
@@ -196,7 +227,12 @@ export class PgPricingRepository implements PricingRepository {
       await client.query('ROLLBACK');
       if (isPgError(error)) {
         if (error.code === '23503') {
-          throw new CustomerNotFoundError(input.customerId);
+          if (error.constraint === CUSTOMER_FK_CONSTRAINT) {
+            throw new CustomerNotFoundError();
+          }
+          if (error.constraint === PLAN_FK_CONSTRAINT) {
+            throw new PlanNotFoundError();
+          }
         }
         if (error.code === '23505') {
           throw new DuplicatePlanAssignmentError(input.customerId, input.effectiveFrom);
@@ -258,4 +294,21 @@ export class PgPricingRepository implements PricingRepository {
       },
     };
   }
+}
+
+export interface CreatePricingServiceOptions {
+  readonly databaseUrl: string;
+  readonly clock: Clock;
+}
+
+export function createPricingService(options: CreatePricingServiceOptions): PricingService {
+  const pool = new Pool({ connectionString: options.databaseUrl });
+  const repository = new PgPricingRepository(pool, options.clock);
+
+  return {
+    createPlanVersion: (planKey, tiers) => repository.createPlanVersion(planKey, tiers),
+    assignPlanToCustomer: (input) => repository.assignPlanToCustomer(input),
+    getActiveCustomerPlan: (customerId, at) => repository.getActiveCustomerPlan(customerId, at),
+    close: () => pool.end(),
+  };
 }
