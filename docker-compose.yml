@@ -30,5 +30,22 @@ services:
     ports:
       - "${PORT:-3000}:3000"
 
+  postgres-test:
+    image: postgres:16-alpine
+    profiles: ["test"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_TEST_USER:-billing}
+      POSTGRES_PASSWORD: ${POSTGRES_TEST_PASSWORD:-billing}
+      POSTGRES_DB: ${POSTGRES_TEST_DB:-billing_test}
+    ports:
+      - "5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_TEST_USER:-billing} -d ${POSTGRES_TEST_DB:-billing_test}"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
 volumes:
   postgres_data:

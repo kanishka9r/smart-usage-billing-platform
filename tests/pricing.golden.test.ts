@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { formatPaise, parseNonNegativePaise, parsePaise } from '../src/platform/index.js';
 import {
-  DEFAULT_API_CALLS_V1_TIERS,
-  maxUnitsWithinBudget,
-  normalizeTiers,
-  priceUnits,
-} from '../src/pricing/index.js';
+  MAX_SAFE_PAISE,
+  parseNonNegativePaise,
+  parsePaise,
+  toSafePaiseNumber,
+  UnsafeMoneyError,
+} from '../src/platform/index.js';
+import { formatPaise } from '../src/platform/money.js';
+import { maxUnitsWithinBudget, priceUnits } from '../src/pricing/index.js';
+import { DEFAULT_API_CALLS_V1_TIERS, normalizeTiers } from '../src/pricing/pricing.js';
 
 describe('Graduated pricing golden tests ("api-calls" v1)', () => {
   it.each([
@@ -67,10 +70,12 @@ describe('Graduated pricing golden tests ("api-calls" v1)', () => {
     expect(() => priceUnits(DEFAULT_API_CALLS_V1_TIERS, 1.5)).toThrow();
   });
 
-  it('parses and formats BigInt paise explicitly (handling pg string results)', () => {
+  it('parses and formats BigInt paise explicitly and rejects unsafe JSON integer conversion', () => {
     expect(parsePaise('999990')).toBe(999_990n);
     expect(parsePaise('9007199254740993')).toBe(9007199254740993n);
     expect(formatPaise(9007199254740993n)).toBe('9007199254740993');
+    expect(toSafePaiseNumber(MAX_SAFE_PAISE)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(() => toSafePaiseNumber(MAX_SAFE_PAISE + 1n)).toThrow(UnsafeMoneyError);
     expect(() => parsePaise('10.50')).toThrow();
     expect(() => parseNonNegativePaise('-1')).toThrow();
   });

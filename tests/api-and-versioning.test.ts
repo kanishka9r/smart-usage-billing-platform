@@ -1,26 +1,31 @@
+/**
+ * Fast HTTP / domain tests backed by in-memory repositories.
+ *
+ * NOTE: These tests run without PostgreSQL and DO NOT prove database-level invariants.
+ * Only tests/db.integration.test.ts (real PostgreSQL 16) proves:
+ *   - Plain SQL migrations apply cleanly on an empty DB and are idempotent
+ *   - Advisory-locked concurrent plan version creation (20 parallel calls -> 1..20)
+ *   - DB immutability triggers blocking UPDATE, DELETE, and TRUNCATE on pricing tables
+ *   - FK constraint-name distinction (customer_plans_customer_id_fkey vs customer_plans_plan_id_fkey)
+ *   - PostgreSQL BIGINT (> 2^53) string round-tripping into TypeScript BigInt
+ */
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  generateCustomerApiKey,
-  hashApiKey,
-  SimulatedClock,
-  type CreatedCustomerResult,
-  type CustomerRepository,
-  type DbPool,
-} from '../src/platform/index.js';
+import { generateCustomerApiKey, hashApiKey } from '../src/platform/auth.js';
+import type { CreatedCustomerResult, CustomerRepository } from '../src/platform/customers.js';
+import { SimulatedClock } from '../src/platform/index.js';
 import {
   CustomerNotFoundError,
-  DEFAULT_API_CALLS_V1_TIERS,
   DuplicatePlanAssignmentError,
-  normalizeTiers,
   PlanNotFoundError,
   type ActiveCustomerPlan,
   type AssignPlanInput,
   type CustomerPlanAssignment,
   type PlanWithTiers,
-  type PricingRepository,
   type PricingTier,
 } from '../src/pricing/index.js';
+import { DEFAULT_API_CALLS_V1_TIERS, normalizeTiers } from '../src/pricing/pricing.js';
+import type { PricingRepository } from '../src/pricing/repository.js';
 import { buildServer } from '../src/server.js';
 
 const OPERATOR_KEY = 'test-operator-secret-key';
@@ -91,7 +96,7 @@ class InMemoryPricingRepository implements PricingRepository {
 
   async assignPlanToCustomer(input: AssignPlanInput): Promise<CustomerPlanAssignment> {
     if (!this.customers.customerIds.has(input.customerId)) {
-      throw new CustomerNotFoundError(input.customerId);
+      throw new CustomerNotFoundError();
     }
 
     const plan =
@@ -102,7 +107,7 @@ class InMemoryPricingRepository implements PricingRepository {
           );
 
     if (!plan) {
-      throw new PlanNotFoundError('Requested plan version does not exist');
+      throw new PlanNotFoundError();
     }
 
     const duplicate = this.assignments.find(
@@ -149,7 +154,7 @@ class InMemoryPricingRepository implements PricingRepository {
   }
 }
 
-describe('HTTP API and immutable plan versioning', () => {
+describe('HTTP API and immutable plan versioning (in-memory)', () => {
   let app: Awaited<ReturnType<typeof buildServer>> | undefined;
 
   afterEach(async () => {
@@ -164,12 +169,13 @@ describe('HTTP API and immutable plan versioning', () => {
     const customers = new InMemoryCustomerRepository(clock);
     const pricing = new InMemoryPricingRepository(clock, customers);
     app = await buildServer({
-      pool: {} as DbPool,
       clock,
       operatorApiKey: OPERATOR_KEY,
-      customers,
+      platform: {
+        createCustomer: (name) => customers.createCustomer(name),
+        checkHealth: async () => true,
+      },
       pricing,
-      checkHealth: async () => true,
     });
     return { app, clock, customers, pricing };
   }
@@ -241,7 +247,7 @@ describe('HTTP API and immutable plan versioning', () => {
     expect(assignV1.statusCode).toBe(201);
     expect(assignV1.json().planVersion).toBe(1);
 
-    // Quote on v1 before v2 exists
+    // Quote on v1 before v2 exists (money returned as JSON integer)
     const quoteBefore = await ctx.app.inject({
       method: 'GET',
       url: `/v1/pricing/quote?customerId=${customer.id}&units=28333`,
@@ -249,9 +255,10 @@ describe('HTTP API and immutable plan versioning', () => {
     });
     expect(quoteBefore.statusCode).toBe(200);
     expect(quoteBefore.json().planVersion).toBe(1);
-    expect(quoteBefore.json().pricePaise).toBe('999990');
+    expect(quoteBefore.json().pricePaise).toBe(999_990);
+    expect(typeof quoteBefore.json().pricePaise).toBe('number');
 
-    // Create "api-calls" v2 with much higher prices
+    // Create "api-calls" v2 with much higher prices (units & money strictly strings in body)
     const createV2 = await ctx.app.inject({
       method: 'POST',
       url: '/v1/plans',
@@ -259,14 +266,19 @@ describe('HTTP API and immutable plan versioning', () => {
       payload: {
         planKey: 'api-calls',
         tiers: [
-          { upToUnits: 500, unitPricePaise: '100' },
+          { upToUnits: '500', unitPricePaise: '100' },
           { upToUnits: null, unitPricePaise: '500' },
         ],
       },
     });
     expect(createV2.statusCode).toBe(201);
-    const v2 = createV2.json() as { id: string; version: number };
+    const v2 = createV2.json() as {
+      id: string;
+      version: number;
+      tiers: Array<{ upToUnits: string | null; unitPricePaise: number }>;
+    };
     expect(v2.version).toBe(2);
+    expect(v2.tiers[0]?.unitPricePaise).toBe(100);
 
     // GOLDEN TEST: Creating plan v2 does NOT change the customer's v1 quote
     const quoteAfterV2 = await ctx.app.inject({
@@ -276,7 +288,7 @@ describe('HTTP API and immutable plan versioning', () => {
     });
     expect(quoteAfterV2.statusCode).toBe(200);
     expect(quoteAfterV2.json().planVersion).toBe(1);
-    expect(quoteAfterV2.json().pricePaise).toBe('999990');
+    expect(quoteAfterV2.json().pricePaise).toBe(999_990);
 
     // Verify 28,334 boundary on v1
     const quoteOver = await ctx.app.inject({
@@ -284,7 +296,7 @@ describe('HTTP API and immutable plan versioning', () => {
       url: `/v1/pricing/quote?customerId=${customer.id}&units=28334`,
       headers,
     });
-    expect(quoteOver.json().pricePaise).toBe('1000020');
+    expect(quoteOver.json().pricePaise).toBe(1_000_020);
 
     // Assign v2 effective Feb 1, 2026 and verify clock boundary activates it
     const assignV2 = await ctx.app.inject({
@@ -305,7 +317,7 @@ describe('HTTP API and immutable plan versioning', () => {
       headers,
     });
     expect(stillV1.json().planVersion).toBe(1);
-    expect(stillV1.json().pricePaise).toBe('0');
+    expect(stillV1.json().pricePaise).toBe(0);
 
     ctx.clock.advanceMs(1); // 2026-02-01T00:00:00.000Z
     const nowV2 = await ctx.app.inject({
@@ -315,7 +327,68 @@ describe('HTTP API and immutable plan versioning', () => {
     });
     expect(nowV2.json().planVersion).toBe(2);
     // 500 * 100 + 500 * 500 = 50,000 + 250,000 = 300,000 paise
-    expect(nowV2.json().pricePaise).toBe('300000');
+    expect(nowV2.json().pricePaise).toBe(300_000);
+  });
+
+  it('rejects numeric upToUnits/unitPricePaise in request bodies (strings only)', async () => {
+    const ctx = await setup();
+    const res = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/plans',
+      headers: { 'x-api-key': OPERATOR_KEY },
+      payload: {
+        planKey: 'numeric-rejected',
+        tiers: [{ upToUnits: 1000, unitPricePaise: 50 }],
+      },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('returns an error instead of rounding when money exceeds Number.MAX_SAFE_INTEGER', async () => {
+    const ctx = await setup();
+    const headers = { 'x-api-key': OPERATOR_KEY };
+
+    // Case 1: POST /v1/plans response money field > Number.MAX_SAFE_INTEGER
+    const planRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/plans',
+      headers,
+      payload: {
+        planKey: 'huge-price',
+        tiers: [{ upToUnits: null, unitPricePaise: '9007199254740992' }],
+      },
+    });
+    expect(planRes.statusCode).toBe(422);
+    expect(planRes.json().error).toMatch(/safe integer/i);
+
+    // Case 2: GET /v1/pricing/quote computed price > Number.MAX_SAFE_INTEGER
+    const customerRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/v1/customers',
+      headers,
+      payload: { name: 'Big Usage Corp' },
+    });
+    const customerId = customerRes.json().id as string;
+
+    await ctx.app.inject({
+      method: 'POST',
+      url: `/v1/customers/${customerId}/plan`,
+      headers,
+      payload: {
+        planKey: 'api-calls',
+        version: 1,
+        effectiveFrom: '2026-01-01T00:00:00.000Z',
+      },
+    });
+
+    // At 30 paise/unit past 10,000 units, 300,239,975,158,034 units exceeds 2^53 - 1 paise.
+    const quoteRes = await ctx.app.inject({
+      method: 'GET',
+      url: `/v1/pricing/quote?customerId=${customerId}&units=300239975158034`,
+      headers,
+    });
+    expect(quoteRes.statusCode).toBe(422);
+    expect(quoteRes.json().error).toMatch(/safe integer/i);
   });
 
   it('rejects invalid quote query params with 400', async () => {
